@@ -1,4 +1,4 @@
-ARG TARGET_BASE_IMAGE=debian:bookworm
+ARG TARGET_BASE_IMAGE=debian:trixie
 ARG JAVA_VERSION=21
 # Minimum Temurin version, build fails below it (CVE-2026-114938 "Java4Shell").
 # Fixed releases: 17.0.21.1, 21.0.13.1, 25.0.5.1 - adjust together with JAVA_VERSION.
@@ -59,51 +59,28 @@ ENV LC_ALL=C.UTF-8
 
 COPY --from=jresource /jre $JAVA_HOME
 
-# using backports for libreoffice 24.x (bookworm has 7.x)
-RUN echo 'deb http://deb.debian.org/debian bookworm-backports main' > /etc/apt/sources.list.d/backports.list \
+# using backports for libreoffice 26.x (trixie has 25.x)
+RUN echo 'deb http://deb.debian.org/debian trixie-backports main' > /etc/apt/sources.list.d/backports.list \
   # upgrade packages of the base layer too, otherwise security fixes (e.g. libbrotli1) are never picked up
-  && apt-get update && apt-get -y upgrade && apt-get -y install \
-  apt-transport-https locales-all libpng16-16 libxinerama1 libgl1-mesa-glx libfontconfig1 libfreetype6 libxrender1 \
-  libxcb-shm0 libxcb-render0 adduser cpio findutils gosu \
-  # wget + ca-certificates needed to fetch the Bouncy Castle 1.86 jars (see CVE remediation below)
-  wget ca-certificates \
+  && apt-get update && apt-get -y upgrade && apt-get -y install --no-install-recommends \
+  locales-all libpng16-16t64 libxinerama1 libgl1 libfontconfig1 libfreetype6 libxrender1 \
+  libxcb-shm0 libxcb-render0 adduser cpio findutils gosu fontconfig \
   # procps needed for us finding the libreoffice process, see https://github.com/sbraconnier/jodconverter/issues/127#issuecomment-463668183
   procps \
-  # using backports for libreoffice 24.x (bookworm has 7.x)
-  && apt-get -y install -t bookworm-backports libreoffice libreoffice-base libreoffice-common libreoffice-base-core \
-  && apt-get update && apt-get purge -y \
-    firebird3.0-common \
-    firebird3.0-common-doc \
-    firebird3.0-server-core \
-    firebird3.0-utils \
+  fonts-crosextra-caladea fonts-crosextra-carlito fonts-dejavu fonts-liberation fonts-liberation-sans-narrow \
+  fonts-linuxlibertine fonts-noto-core fonts-noto-extra fonts-noto-mono fonts-noto-ui-core fonts-sil-gentium-basic \
+  # using backports for libreoffice 26.x (trixie has 25.x)
+  && apt-get -y install --no-install-recommends -t trixie-backports \
+    libreoffice-core libreoffice-common libreoffice-writer libreoffice-calc libreoffice-impress libreoffice-draw libreoffice-math \
   && apt-get autoremove -y \
   && apt-get clean \
-  # --- CVE-2026-111497: libbrotli1 (loaded by soffice.bin) must be >= 1.0.9-2+deb12u1, fail the build otherwise ---
+  # --- CVE-2026-111497: libbrotli1 (loaded by soffice.bin) must be >= 1.1.0-2+deb13u1, fail the build otherwise ---
   && BROTLI_VERSION="$(dpkg-query -W -f='${Version}' libbrotli1)" \
-  && { dpkg --compare-versions "$BROTLI_VERSION" ge 1.0.9-2+deb12u1 \
+  && { dpkg --compare-versions "$BROTLI_VERSION" ge 1.1.0-2+deb13u1 \
        || { echo "libbrotli1 $BROTLI_VERSION is vulnerable (CVE-2026-111497)"; exit 1; }; } \
-  # --- CVE-2026-71885: replace Debian Bouncy Castle 1.72 (transitive LibreOffice dep) with upstream 1.86 ---
-  # The scan reads the dpkg database, so we must raise the recorded package version, not just swap the jar.
-  # Purging the packages is not an option: libitext-java (and other LibreOffice deps) depend on them, which
-  # breaks later apt operations. Instead we rebuild each libbc*-java as a minimal .deb at version 1.86-1 that
-  # ships the real upstream jar, then install it as an UPGRADE over 1.72-2 - this keeps all dependencies
-  # satisfied, bumps the dpkg version so the scan is clean, and provides functional Bouncy Castle 1.86.
-  && BC_VERSION=1.86 \
-  && BC_BASE=https://repo1.maven.org/maven2/org/bouncycastle \
-  && mkdir -p /tmp/bcbuild \
-  && for pair in bcprov:libbcprov-java bcpkix:libbcpkix-java bcmail:libbcmail-java bcutil:libbcutil-java; do \
-       art="${pair%%:*}"; pkg="${pair##*:}"; \
-       url="$BC_BASE/${art}-jdk18on/${BC_VERSION}/${art}-jdk18on-${BC_VERSION}.jar"; \
-       root="/tmp/bcbuild/$pkg"; \
-       mkdir -p "$root/DEBIAN" "$root/usr/share/java"; \
-       wget -q "$url"          -O "$root/usr/share/java/${art}.jar" && \
-       wget -q "${url}.sha256" -O "/tmp/${art}.sha256" && \
-       echo "$(cat /tmp/${art}.sha256)  $root/usr/share/java/${art}.jar" | sha256sum -c - && \
-       printf 'Package: %s\nVersion: %s-1\nArchitecture: all\nMaintainer: jodconverter base image\nSection: java\nPriority: optional\nDescription: Bouncy Castle %s (upstream jar, CVE-2026-71885 remediation)\n' "$pkg" "$BC_VERSION" "$BC_VERSION" > "$root/DEBIAN/control" && \
-       dpkg-deb --build --root-owner-group "$root" "/tmp/${pkg}.deb" || exit 1; \
-     done \
-  && dpkg -i /tmp/libbcprov-java.deb /tmp/libbcpkix-java.deb /tmp/libbcmail-java.deb /tmp/libbcutil-java.deb \
-  && rm -rf /tmp/bcbuild /tmp/*.deb /tmp/*.sha256 \
+  && UNWANTED="$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' \
+       | awk '$1 == "ii" && $2 ~ /^(libavcodec|libavformat|libavfilter|libavutil|libpostproc|libswscale|libswresample|gstreamer1\.0-|libmagick|imagemagick|libopenexr|libmbedcrypto|firebird|libhsqldb|libbc.*-java)/ { print $2 }')" \
+  && { [ -z "$UNWANTED" ] || { echo "unwanted packages installed: $UNWANTED"; exit 1; }; } \
   && groupadd $NONPRIVGROUP \
   && useradd -m $NONPRIVUSER -g $NONPRIVGROUP \
   && rm -rf /var/lib/apt/lists/*
